@@ -74,11 +74,15 @@ on:
         required: false
         type: boolean
         default: true
-      enable_quay_push:
-        description: 'Also push the image to Quay after the JFrog push (best effort). Set to false to skip every Quay step'
+      enable_quay:
+        description: 'Enable Quay.io deployment. Requires quay_org to be set.'
         required: false
         type: boolean
-        default: true
+        default: false
+      quay_org:
+        description: 'Quay organization name e.g. tfy-images, tfy-private-images, tfy-internal-images'
+        required: false
+        type: string
       enable_ghcr:
         description: 'Enable push to GitHub Container Registry (ghcr.io)'
         required: false
@@ -222,6 +226,8 @@ jobs:
       JFROG_IMAGE_URL: ${{ inputs.artifactory_repository_url }}/${{ inputs.image_artifact_name }}
       ECR_IMAGE_URL: ${{ inputs.ecr_repository_url }}/${{ inputs.image_artifact_name }}
       GHCR_IMAGE_URL: ${{ inputs.ghcr_repository_url }}/${{ inputs.image_artifact_name }}
+      QUAY_IMAGE_URL: ${{ inputs.quay_org != '' && format('quay.io/{0}/{1}', inputs.quay_org, inputs.image_artifact_name) || '' }}
+      QUAY_ROBOT: ${{ inputs.quay_org != '' && format('{0}+github-quay-push', inputs.quay_org) || '' }}
     steps:
       - name: Free Disk Space (Ubuntu)
         if: ${{ inputs.free_disk_space }}
@@ -247,8 +253,8 @@ jobs:
 
       - name: Validate registry configuration
         run: |
-          if [ "${{ inputs.enable_jfrog }}" != "true" ] && [ "${{ inputs.enable_public_ecr }}" != "true" ] && [ "${{ inputs.enable_ghcr }}" != "true" ]; then
-            echo "Error: At least one registry must be enabled (enable_jfrog, enable_public_ecr or enable_ghcr)"
+          if [ "${{ inputs.enable_jfrog }}" != "true" ] && [ "${{ inputs.enable_public_ecr }}" != "true" ] && [ "${{ inputs.enable_ghcr }}" != "true" ] && [ "${{ inputs.enable_quay }}" != "true" ]; then
+            echo "Error: At least one registry must be enabled (enable_jfrog, enable_public_ecr, enable_ghcr or enable_quay)"
             exit 1
           fi
 
@@ -269,6 +275,13 @@ jobs:
           if [ "${{ inputs.enable_ghcr }}" == "true" ]; then
             if [ -z "${{ inputs.ghcr_repository_url }}" ]; then
               echo "Error: ghcr_repository_url is required when enable_ghcr is true"
+              exit 1
+            fi
+          fi
+
+          if [ "${{ inputs.enable_quay }}" == "true" ]; then
+            if [ -z "${{ inputs.quay_org }}" ]; then
+              echo "Error: quay_org is required when enable_quay is true"
               exit 1
             fi
           fi
@@ -317,6 +330,34 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.ghcr_token || github.token }}
+
+      - name: Log in to Quay (OIDC)
+        if: ${{ inputs.enable_quay }}
+        env:
+          ORG: ${{ inputs.quay_org }}
+          ROBOT: ${{ env.QUAY_ROBOT }}
+          IMAGE_NAME: ${{ inputs.image_artifact_name }}
+        run: |
+          set -euo pipefail
+
+          GH_OIDC=$(curl -sf -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=quay" | jq -r '.value // empty')
+          [ -n "$GH_OIDC" ] || { echo "::error::could not get a GitHub OIDC token for Quay"; exit 1; }
+
+          QUAY_TOKEN=$(curl -sf -u "${ROBOT}:${GH_OIDC}" \
+            https://quay.io/oauth2/federation/robot/token | jq -r '.token // empty')
+          [ -n "$QUAY_TOKEN" ] || { echo "::error::Quay federation exchange failed for ${ROBOT} (subject repo:${GITHUB_REPOSITORY}:environment:quay-push)"; exit 1; }
+          echo "::add-mask::${QUAY_TOKEN}"
+
+          echo "$QUAY_TOKEN" | docker login quay.io -u "$ROBOT" --password-stdin > /dev/null
+
+          REGISTRY_TOKEN=$(curl -sf -u "${ROBOT}:${QUAY_TOKEN}" \
+            "https://quay.io/v2/auth?service=quay.io&scope=repository:${ORG}/${IMAGE_NAME}:pull,push" | jq -r '.token // empty')
+          [ -n "$REGISTRY_TOKEN" ] || { echo "::error::could not get a registry token for ${ORG}/${IMAGE_NAME}"; exit 1; }
+          echo "::add-mask::${REGISTRY_TOKEN}"
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${REGISTRY_TOKEN}" \
+            "https://quay.io/v2/${ORG}/${IMAGE_NAME}/tags/list")
+          [ "$STATUS" = "200" ] || { echo "::error::quay.io/${ORG}/${IMAGE_NAME} is missing or not accessible to ${ROBOT} (HTTP ${STATUS})"; exit 1; }
 
       - name: Resolve private ECR pull registry
         id: ecr_pull_target
@@ -391,9 +432,11 @@ jobs:
           JFROG_IMAGE_URL: ${{ env.JFROG_IMAGE_URL }}
           ECR_IMAGE_URL: ${{ env.ECR_IMAGE_URL }}
           GHCR_IMAGE_URL: ${{ env.GHCR_IMAGE_URL }}
+          QUAY_IMAGE_URL: ${{ env.QUAY_IMAGE_URL }}
           ENABLE_JFROG: ${{ inputs.enable_jfrog }}
           ENABLE_ECR: ${{ inputs.enable_public_ecr }}
           ENABLE_GHCR: ${{ inputs.enable_ghcr }}
+          ENABLE_QUAY: ${{ inputs.enable_quay }}
         run: |
           TAGS=()
 
@@ -420,6 +463,11 @@ jobs:
             TAGS+=("$GHCR_IMAGE_URL:${{ inputs.image_tag }}")
           fi
 
+          if [ "$ENABLE_QUAY" == "true" ]; then
+            echo "Adding Quay tag: $QUAY_IMAGE_URL:${{ inputs.image_tag }}"
+            TAGS+=("$QUAY_IMAGE_URL:${{ inputs.image_tag }}")
+          fi
+
           # Process extra tags if provided
           if [ -n "${{ inputs.extra_image_tag }}" ]; then
             echo "Processing extra image tags: ${{ inputs.extra_image_tag }}"
@@ -440,6 +488,10 @@ jobs:
                 if [ "$ENABLE_GHCR" == "true" ]; then
                   echo "Adding extra GHCR tag: $GHCR_IMAGE_URL:$tag"
                   TAGS+=("$GHCR_IMAGE_URL:$tag")
+                fi
+                if [ "$ENABLE_QUAY" == "true" ]; then
+                  echo "Adding extra Quay tag: $QUAY_IMAGE_URL:$tag"
+                  TAGS+=("$QUAY_IMAGE_URL:$tag")
                 fi
               fi
             done <<< "${{ inputs.extra_image_tag }}"
@@ -464,9 +516,12 @@ jobs:
           elif [ "${{ inputs.enable_public_ecr }}" == "true" ]; then
             echo "cache_ref=${{ env.ECR_IMAGE_URL }}:buildcache" >> $GITHUB_OUTPUT
             echo "Using ECR for build cache"
-          else
+          elif [ "${{ inputs.enable_ghcr }}" == "true" ]; then
             echo "cache_ref=${{ env.GHCR_IMAGE_URL }}:buildcache" >> $GITHUB_OUTPUT
             echo "Using GHCR for build cache"
+          else
+            echo "cache_ref=${{ env.QUAY_IMAGE_URL }}:buildcache" >> $GITHUB_OUTPUT
+            echo "Using Quay for build cache"
           fi
 
       - name: Build and push image
@@ -502,6 +557,7 @@ jobs:
           ENABLE_JFROG: ${{ inputs.enable_jfrog }}
           ENABLE_ECR: ${{ inputs.enable_public_ecr }}
           ENABLE_GHCR: ${{ inputs.enable_ghcr }}
+          ENABLE_QUAY: ${{ inputs.enable_quay }}
           ENABLE_SBOM: ${{ inputs.enable_sbom }}
         run: |
           set -euo pipefail
@@ -527,6 +583,7 @@ jobs:
           if [ "$ENABLE_JFROG" == "true" ]; then REFS+=("${JFROG_IMAGE_URL}@${DIGEST}"); fi
           if [ "$ENABLE_ECR" == "true" ]; then REFS+=("${ECR_IMAGE_URL}@${DIGEST}"); fi
           if [ "$ENABLE_GHCR" == "true" ]; then REFS+=("${GHCR_IMAGE_URL}@${DIGEST}"); fi
+          if [ "$ENABLE_QUAY" == "true" ]; then REFS+=("${QUAY_IMAGE_URL}@${DIGEST}"); fi
 
           SIG_FILE="${BASE}.sig"
           CERT_FILE="${BASE}.pem"
@@ -551,126 +608,6 @@ jobs:
           echo "signature_file=${SIG_FILE}" >> "$GITHUB_OUTPUT"
           echo "certificate_file=${CERT_FILE}" >> "$GITHUB_OUTPUT"
 
-      # ============ Quay (best effort, after the JFrog push) ============
-      - name: Determine Quay target
-        id: quay_target
-        if: ${{ inputs.enable_jfrog && inputs.enable_quay_push }}
-        continue-on-error: true
-        env:
-          JFROG_REPOSITORY_URL: ${{ inputs.artifactory_repository_url }}
-          IMAGE_NAME: ${{ inputs.image_artifact_name }}
-          IMAGE_TAG: ${{ inputs.image_tag }}
-          EXTRA_IMAGE_TAGS: ${{ inputs.extra_image_tag }}
-        run: |
-          case "$JFROG_REPOSITORY_URL" in
-            tfy.jfrog.io/tfy-images|tfy.jfrog.io/tfy-images/*) ORG=tfy-images ;;
-            tfy.jfrog.io/tfy-private-images|tfy.jfrog.io/tfy-private-images/*) ORG=tfy-private-images ;;
-            *) echo "No Quay target for ${JFROG_REPOSITORY_URL}; skipping Quay push."; exit 0 ;;
-          esac
-          SUBPATH="${JFROG_REPOSITORY_URL#tfy.jfrog.io/${ORG}}"
-          SUBPATH="${SUBPATH#/}"
-          REPO_PATH="${SUBPATH:+${SUBPATH}/}${IMAGE_NAME}"
-          QUAY_IMAGE="quay.io/${ORG}/${REPO_PATH}"
-          TAGS="${QUAY_IMAGE}:${IMAGE_TAG}"
-          while IFS= read -r line; do
-            line=$(echo "$line" | sed 's/^"//;s/"$//;s/ //g')
-            if [ -n "$line" ]; then
-              TAGS="${TAGS}"$'\n'"${QUAY_IMAGE}:${line}"
-            fi
-          done <<< "$EXTRA_IMAGE_TAGS"
-          {
-            echo "org=${ORG}"
-            echo "repo_path=${REPO_PATH}"
-            echo "robot=${ORG}+github-quay-push"
-            echo "tags<<EOF"
-            echo "$TAGS"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Log in to Quay (OIDC)
-        id: quay_login
-        if: ${{ steps.quay_target.outputs.org != '' }}
-        continue-on-error: true
-        env:
-          ORG: ${{ steps.quay_target.outputs.org }}
-          ROBOT: ${{ steps.quay_target.outputs.robot }}
-          REPO_PATH: ${{ steps.quay_target.outputs.repo_path }}
-        run: |
-          warn() { echo "::warning title=Quay push skipped::$1"; echo "- Quay push skipped: $1" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
-
-          GH_OIDC=$(curl -sf -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=quay" | jq -r '.value // empty') || true
-          [ -n "$GH_OIDC" ] || warn "could not get a GitHub OIDC token"
-
-          QUAY_TOKEN=$(curl -sf -u "${ROBOT}:${GH_OIDC}" \
-            https://quay.io/oauth2/federation/robot/token | jq -r '.token // empty') || true
-          [ -n "$QUAY_TOKEN" ] || warn "Quay federation exchange failed for ${ROBOT} (subject repo:${GITHUB_REPOSITORY}:environment:quay-push)"
-          echo "::add-mask::${QUAY_TOKEN}"
-
-          echo "$QUAY_TOKEN" | docker login quay.io -u "$ROBOT" --password-stdin > /dev/null || warn "docker login to quay.io failed for ${ROBOT}"
-
-          REGISTRY_TOKEN=$(curl -sf -u "${ROBOT}:${QUAY_TOKEN}" \
-            "https://quay.io/v2/auth?service=quay.io&scope=repository:${ORG}/${REPO_PATH}:pull,push" | jq -r '.token // empty') || true
-          [ -n "$REGISTRY_TOKEN" ] || warn "could not get a registry token for ${ORG}/${REPO_PATH}"
-          echo "::add-mask::${REGISTRY_TOKEN}"
-          STATUS=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${REGISTRY_TOKEN}" \
-            "https://quay.io/v2/${ORG}/${REPO_PATH}/tags/list") || true
-          [ "$STATUS" = "200" ] || warn "quay.io/${ORG}/${REPO_PATH} is missing or not accessible to ${ROBOT} (HTTP ${STATUS})"
-
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-
-      # Same build inputs as the JFrog push, so every layer comes from the registry build cache.
-      - name: Push image to Quay
-        id: quay_push
-        if: ${{ steps.quay_login.outputs.ready == 'true' }}
-        continue-on-error: true
-        uses: docker/build-push-action@v6
-        with:
-          push: true
-          provenance: ${{ inputs.enable_provenance }}
-          file: ${{ inputs.dockerfile_path }}
-          context: ${{ inputs.image_context }}
-          platforms: ${{ inputs.platforms }}
-          tags: ${{ steps.quay_target.outputs.tags }}
-          cache-from: type=registry,ref=${{ steps.cache_registry.outputs.cache_ref }}
-          build-args: |
-            ${{ inputs.image_build_args }}
-            ${{ secrets.image_build_secrets }}
-
-      - name: Sign Quay image with Cosign
-        id: quay_sign
-        if: ${{ inputs.enable_sign && steps.quay_push.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          COSIGN_YES: 'true'
-          QUAY_IMAGE: quay.io/${{ steps.quay_target.outputs.org }}/${{ steps.quay_target.outputs.repo_path }}
-          QUAY_DIGEST: ${{ steps.quay_push.outputs.digest }}
-        run: cosign sign --yes "${QUAY_IMAGE}@${QUAY_DIGEST}"
-
-      - name: Quay push summary
-        if: ${{ steps.quay_login.outputs.ready == 'true' }}
-        continue-on-error: true
-        env:
-          TAGS: ${{ steps.quay_target.outputs.tags }}
-          PUSH_OUTCOME: ${{ steps.quay_push.outcome }}
-          SIGN_OUTCOME: ${{ steps.quay_sign.outcome }}
-        run: |
-          if [ "$SIGN_OUTCOME" = "failure" ]; then
-            echo "::warning title=Quay signing failed::The Quay image was pushed but not signed."
-            echo "- Quay image pushed but cosign signing failed." >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$PUSH_OUTCOME" = "success" ]; then
-            echo "### Pushed to Quay" >> "$GITHUB_STEP_SUMMARY"
-            while IFS= read -r tag; do
-              if [ -n "$tag" ]; then
-                echo "- \`${tag}\`" >> "$GITHUB_STEP_SUMMARY"
-              fi
-            done <<< "$TAGS"
-          else
-            echo "::warning title=Quay push failed::Quay push failed; the JFrog push is unaffected."
-            echo "- Quay push failed; the JFrog push is unaffected." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Install Syft
         id: syft
         if: ${{ inputs.enable_sbom }}
@@ -683,6 +620,8 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
           ENABLE_JFROG: ${{ inputs.enable_jfrog }}
           ENABLE_ECR: ${{ inputs.enable_public_ecr }}
+          ENABLE_GHCR: ${{ inputs.enable_ghcr }}
+          ENABLE_QUAY: ${{ inputs.enable_quay }}
           SYFT: ${{ steps.syft.outputs.cmd }}
         run: |
           set -euo pipefail
@@ -703,8 +642,10 @@ jobs:
             REF="${JFROG_IMAGE_URL}@${DIGEST}"
           elif [ "$ENABLE_ECR" == "true" ]; then
             REF="${ECR_IMAGE_URL}@${DIGEST}"
-          else
+          elif [ "$ENABLE_GHCR" == "true" ]; then
             REF="${GHCR_IMAGE_URL}@${DIGEST}"
+          else
+            REF="${QUAY_IMAGE_URL}@${DIGEST}"
           fi
 
           # Build a filesystem-safe SBOM file name from the artifact name and tag.
